@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Bloom.h"
+#include "CompositeTarget.h"
 #include "DebugView.h"
 #include "DepthOfField.h"
 #include "FlareConvolution.h"
@@ -10,6 +12,8 @@
 #include "Render/ComputePasses.h"
 #include "Telemetry/Telemetry.h"
 
+#include <d3d11_1.h>
+
 #include <atomic>
 
 namespace cs::features::post_processing
@@ -19,7 +23,8 @@ namespace cs::features::post_processing
 	public:
 		explicit SceneEffects(ID3D11Device* a_device);
 		// True only if this frame includes the custom depth-of-field result.
-		bool Bind(ID3D11DeviceContext* a_context, const Settings& a_settings);
+		bool Bind(ID3D11DeviceContext* a_context, const Settings& a_settings, render::Extent a_camera);
+		void RestoreTarget(ID3D11DeviceContext* a_context);
 		static void UseGameInputs(ID3D11DeviceContext* a_context) noexcept;
 		void CollectTelemetry(telemetry::Sink& a_sink) const;
 		enum class Buffer
@@ -53,7 +58,7 @@ namespace cs::features::post_processing
 
 	private:
 		FeatureDebugTexture LogLuminance() const;
-		static winrt::com_ptr<ID3D11ComputeShader> Compile(ID3D11Device* a_device, const wchar_t* a_file, const char* a_entry, const char* a_name, bool a_first = false);
+		static winrt::com_ptr<ID3D11ComputeShader> Compile(ID3D11Device* a_device, const wchar_t* a_file, const char* a_entry, const char* a_name);
 
 		struct LocalExposure
 		{
@@ -98,10 +103,10 @@ namespace cs::features::post_processing
 			float purkinjeStart{}, purkinjeMax{}, purkinjeStrength{};
 			float target, radius, mix;
 			float strength, imageSpace;
-			UINT vignetteApplied{}, padding{};
+			UINT vignetteApplied{}, extent{};
 			DirectX::XMFLOAT4 flare;
 		};
-		static_assert(sizeof(Meter) == 80 && offsetof(Meter, flare) == 64 && offsetof(Meter, target) == 36 && offsetof(Meter, strength) == 48 && offsetof(Meter, imageSpace) == 52 && offsetof(Meter, vignetteApplied) == 56);
+		static_assert(sizeof(Meter) == 80 && offsetof(Meter, flare) == 64 && offsetof(Meter, target) == 36 && offsetof(Meter, strength) == 48 && offsetof(Meter, imageSpace) == 52 && offsetof(Meter, vignetteApplied) == 56 && offsetof(Meter, extent) == 60);
 
 		struct Flare
 		{
@@ -180,15 +185,19 @@ namespace cs::features::post_processing
 			float threshold, radius, coarse, current;
 		};
 
-		void Update(ID3D11DeviceContext* a_context, ID3D11Buffer* a_shared, ID3D11ShaderResourceView* a_scene, const Settings& a_settings, SceneHistory::MeterStep a_meterStep, bool a_local, float a_deltaTime, const CameraOptics& a_optics);
+		void Update(ID3D11DeviceContext* a_context, ID3D11Buffer* a_shared, ID3D11ShaderResourceView* a_scene, const Settings& a_settings, SceneHistory::MeterStep a_meterStep, const SceneHistory::Inputs& a_inputs, float a_deltaTime, const CameraOptics& a_optics);
 		void Measure(ID3D11DeviceContext* a_context, render::ComputePasses& a_passes, ID3D11ShaderResourceView* a_scene, bool a_reset);
-		void Blur(ID3D11DeviceContext* a_context, render::ComputePasses& a_passes, ID3D11ShaderResourceView* a_scene, const Settings& a_settings, UINT a_levels);
+		void CreateBloom(ID3D11Device* a_device);
+		void Blur(ID3D11DeviceContext* a_context, ID3D11Buffer* a_shared, ID3D11ShaderResourceView* a_scene, const Settings& a_settings, UINT a_levels);
 		void ReadMeter(ID3D11DeviceContext* a_context, bool a_requested);
 
 		winrt::com_ptr<ID3D11SamplerState> _bloomSampler;
-		winrt::com_ptr<ID3D11ComputeShader> _histogram, _average, _threshold, _first, _downsample, _accumulate;
+		winrt::com_ptr<ID3D11ComputeShader> _histogram, _average;
+		winrt::com_ptr<ID3D11VertexShader> _bloomVertex;
+		winrt::com_ptr<ID3DDeviceContextState> _bloomState;
+		Meter _currentMeter{};
 		buffer::CachedConstantBuffer<Meter> _meter;
-		buffer::CachedConstantBuffer<Bloom> _bloom;
+		buffer::CachedConstantBuffer<Bloom> _bloom, _coarsest;
 		winrt::com_ptr<ID3D11ComputeShader> _vignette;
 		buffer::CachedConstantBuffer<Vignette> _lensShape;
 		std::unique_ptr<buffer::Texture2D> _vignetted;
@@ -197,7 +206,7 @@ namespace cs::features::post_processing
 		winrt::com_ptr<ID3D11Buffer> _staging;
 		bool _pending = false;
 		DXGI_FORMAT _format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-		std::array<std::unique_ptr<buffer::Texture2D>, 9> _down, _up;
+		BloomPass _pyramid;
 		UINT _width = 0, _height = 0;
 		SceneHistory _history;
 		// Non-owning views into this frame's pyramid and exposure buffer.
