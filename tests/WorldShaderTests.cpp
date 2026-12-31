@@ -189,6 +189,7 @@ namespace
 		void CheckGIPyramid(int quarters, const char* mode);
 		void CheckGIHistory();
 		void CheckGIBounds();
+		void CheckGIHorizon();
 
 		WorldInputs input;
 		Pixel technique{};
@@ -752,6 +753,7 @@ namespace
 		ID3D11UnorderedAccessView* outputs[]{ radiance.uav.Get(), frames.uav.Get() };
 		D3D11_SAMPLER_DESC desc{ D3D11_FILTER_MIN_MAG_MIP_POINT, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE_ADDRESS_CLAMP };
 		desc.ComparisonFunc = D3D11_COMPARISON_NEVER;
+		desc.MaxLOD = D3D11_FLOAT32_MAX;
 		ComPtr<ID3D11SamplerState> point, linear;
 		Check(device->CreateSamplerState(&desc, &point));
 		desc.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
@@ -859,6 +861,7 @@ namespace
 		ID3D11SamplerState* none[2]{};
 		context->CSSetShaderResources(0, 11, empty);
 		CheckGIBounds();  // Uses the same point and linear clamp samplers.
+		CheckGIHorizon();
 		context->CSSetSamplers(0, 2, none);
 		context->CSSetShader(nullptr, nullptr, 0);
 	}
@@ -1006,6 +1009,116 @@ namespace
 		run(1, "QUARTER_RES", 0, 2);
 		run(3, "THREE_QUARTER_RES", .25f, .25f);
 		run(4, nullptr, .25f, .25f);
+	}
+
+	void WorldFixture::CheckGIHorizon()
+	{
+		using cs::shader_test::Surface;
+		using DirectX::PackedVector::XMConvertFloatToHalf;
+		constexpr UINT pitch = 32, rows = 33, width = 16;
+		const cs::shader_test::Passes passes{ device.Get(), context.Get() };
+		const auto shader = passes.Compute(shaderRoot, "FO4/ScreenSpaceGI/Preset.cs.hlsl", "main", { { "THREE_QUARTER_RES", "" } });
+
+		// Crop the projection to a 16 x 16 patch of a 2560 x 1440 view.
+		// One slice and one step isolate the two near taps on a road tilted by ten degrees.
+		cs::features::ssgi::Constants data{};
+		data.TexDim = { pitch, rows };
+		data.RcpTexDim = { 1.f / pitch, 1.f / rows };
+		data.FrameDim = { width, width };
+		data.RcpFrameDim = { 1.f / width, 1.f / width };
+		data.NDCToViewMul = { 1.678199f * width / 2560, -.943987f * width / 1440, 0, 0 };
+		data.NDCToViewAdd = { 1.678199f * (592.f / 2560 - .5f), -.943987f * (680.f / 1440 - .5f), 0, 0 };
+		data.DepthFadeRange = { 1024, 2048 };
+		data.NumSlices = data.NumSteps = 1;
+		data.EffectRadius = 128;
+		data.AORadius = 1;
+		data.Thickness = 32;
+		passes.Constants(1, data);
+		passes.Constants(render::kSharedDataSlot, render::SharedDataCB{});
+		cs::features::ssgi::ConsumerCB consumer{};
+		consumer.ComplexAO = consumer.SourceMip = 1;
+
+		const auto field = [&](std::uint8_t x, std::uint8_t y) {
+			const std::vector<std::array<std::uint8_t, 2>> values(pitch * rows, { x, y });
+			const D3D11_SUBRESOURCE_DATA initial{ values.data(), pitch * 2 };
+			return Surface(device.Get(), pitch, rows, DXGI_FORMAT_R8G8_UNORM, 0, &initial);
+		};
+		// Both the depth and packed normal pyramid use two bytes per texel.
+		const auto pyramid = [&](DXGI_FORMAT format, const void* high, const void* low) {
+			const D3D11_SUBRESOURCE_DATA levels[]{ { high, pitch * 2 }, { low, pitch } };
+			const D3D11_TEXTURE2D_DESC desc{ pitch, rows, 2, 1, format, { 1, 0 }, D3D11_USAGE_IMMUTABLE, D3D11_BIND_SHADER_RESOURCE };
+			ComPtr<ID3D11Texture2D> texture;
+			ComPtr<ID3D11ShaderResourceView> view;
+			Check(device->CreateTexture2D(&desc, levels, &texture));
+			Check(device->CreateShaderResourceView(texture.Get(), nullptr, &view));
+			return view;
+		};
+		using PackedNormal = std::array<std::uint8_t, 2>;
+		const std::vector<PackedNormal> fine(pitch * rows, { 128, 19 });
+		std::vector<PackedNormal> coarse(pitch / 2 * (rows / 2), { 128, 19 });
+		std::fill_n(coarse.begin() + 2 * (pitch / 2), pitch / 2, PackedNormal{ 128, 236 });
+		const auto normal = pyramid(DXGI_FORMAT_R8G8_UNORM, fine.data(), coarse.data());
+		Surface ao(device.Get(), pitch, rows, DXGI_FORMAT_R16_UNORM, D3D11_BIND_UNORDERED_ACCESS);
+		Surface luma(device.Get(), pitch, rows, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_BIND_UNORDERED_ACCESS);
+		Surface chroma(device.Get(), pitch, rows, DXGI_FORMAT_R16G16_FLOAT, D3D11_BIND_UNORDERED_ACCESS);
+		Surface previousGeo(device.Get(), pitch, rows, DXGI_FORMAT_R11G11B10_FLOAT, D3D11_BIND_UNORDERED_ACCESS);
+		const auto probe = [&](const char* name, UINT y, float above, float centre, float below, UINT sectors, std::uint8_t direction = 6, std::uint8_t jitter = 3) {
+			const auto noise = field(direction, jitter);
+			std::vector<std::uint16_t> depth(pitch * rows), mip(pitch / 2 * (rows / 2));
+			const UINT row = (2 * y + 1) * 2 / 3;
+			depth[row * pitch + 8] = XMConvertFloatToHalf(848);
+			auto dst = mip.begin() + (row / 2 - 1) * (pitch / 2);
+			for (float value : { above, centre, below })
+				dst = std::fill_n(dst, pitch / 2, XMConvertFloatToHalf(value));
+			const auto view = pyramid(DXGI_FORMAT_R16_FLOAT, depth.data(), mip.data());
+			passes.Constants(render::kSsgiConsumerSlot.first, consumer);
+			ID3D11ShaderResourceView* inputs[]{ view.Get(), nullptr, nullptr, noise.srv.Get(), nullptr, nullptr, nullptr, nullptr, normal.Get() };
+			ID3D11UnorderedAccessView* outputs[]{ ao.uav.Get(), luma.uav.Get(), chroma.uav.Get(), nullptr, previousGeo.uav.Get() };
+			context->CSSetShaderResources(0, 9, inputs);
+			context->CSSetUnorderedAccessViews(0, 5, outputs, nullptr);
+			context->CSSetShader(shader.Get(), nullptr, 0);
+			context->Dispatch(2, 2, 1);
+			ID3D11ShaderResourceView* empty[9]{};
+			ID3D11UnorderedAccessView* release[5]{};
+			context->CSSetShaderResources(0, 9, empty);
+			context->CSSetUnorderedAccessViews(0, 5, release, nullptr);
+			const auto value = ao.Read<std::uint16_t>(context.Get())[y * pitch + 6];
+			// Distance weights take less than one sector off the two near hits.
+			const float covered = value * (32.f / 65535.f);
+			if (sectors == 0 ? value != 0 : covered <= sectors - 1.f || covered > sectors)
+				throw std::runtime_error(std::string("Preset AO ") + name + " sectors " + std::to_string(covered));
+			++samples;
+		};
+		// The right ray crosses row 8.54. Its true depth is 847.8. The nearest
+		// mip centre reads 846 and wrongly blocks eleven of thirty-two sectors.
+		probe("sloped surface", 6, 853.5f, 846, 839, 0);
+		probe("silhouette", 6, 1500, 846, 839, 16);
+		probe("cropped edge", 11, 848, 848, 780, 0);
+		probe("foreground bleed", 6, 748, 848, 848, 0);
+		probe("background bleed", 6, 946, 846, 839, 16);
+		// At y=8.03 the generated depth cell starts at 8 even on a 33-row
+		// allocation. Multiplying the UV by the truncated mip height selects row 3.
+		probe("odd height", 6, 1500, 846, 846, 26, 30);
+		data.Thickness = 0;
+		passes.Constants(1, data);
+		probe("zero thickness", 6, 1500, 846, 839, 0);
+		data.Thickness = 32;
+		passes.Constants(1, data);
+		consumer.RejectSelf = 1;
+		probe("receiver rejection", 6, 1500, 846, 839, 0);
+		// The same y=8.03 ray occupies row 3 of the reduced normal mip.
+		// Row 2 faces the other way and must not count as a crossing wall.
+		probe("odd normal", 6, 1500, 846, 846, 0, 30);
+		probe("crossing wall", 6, 846, 1500, 1500, 27, 38);
+
+		// A longer ray leaves the fine end of the search and hits y=8.13.
+		// The truncated hardware mip sees 1500 instead of the occluder at 840.
+		consumer.RejectSelf = 0;
+		data.FrameDim.x = pitch;
+		data.RcpFrameDim.x = 1.f / pitch;
+		data.NDCToViewMul.x = 1.678199f * pitch / 2560;
+		passes.Constants(1, data);
+		probe("distant silhouette", 6, 1500, 840, 840, 3, 2, 75);
 	}
 
 	void CheckLighting(WorldFixture& test)

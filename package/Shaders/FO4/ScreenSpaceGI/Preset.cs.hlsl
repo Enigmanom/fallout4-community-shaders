@@ -18,6 +18,44 @@ namespace PresetGI
 		return HorizonBitmask(ScreenSpaceGI::ComplexAO ? smoothstep(0.0, 1.0, arc) : arc);
 	}
 
+	// Both pyramids have the same allocation, but normals start on the
+	// working grid. Clamp to the populated cells and the physical mip.
+	uint2 LastCell(float2 active, uint level)
+	{
+		return min((max(uint2(active), 1u) - 1u) >> level, max(uint2(TexDim) >> level, 1u) - 1u);
+	}
+
+	// Project the ray onto the depth grid. The pyramid covers 2^level display
+	// pixels per texel, including a partial last tile on a cropped viewport.
+	float OcclusionDepth(float2 uv, float mip, uint lastLevel, float pointDepth)
+	{
+		uint level = min(uint(mip + 0.5), lastLevel);
+		// Once the search moves above the source mip, the ray spans about
+		// ten texels. Reuse the point sample unless the mip lost a row or column.
+		bool refine = mip == float(ScreenSpaceGI::SourceMip);
+		[branch] if (!refine && !any(uint2(TexDim) & ((1u << level) - 1u))) return pointDepth;
+		uint2 last = LastCell(FrameDim, level);
+		float2 projected = uv * FrameDim * exp2(-float(level));
+		if (!refine)
+			return srcWorkingDepth.Load(int3(min(uint2(projected), last), level));
+		float2 pos = clamp(projected - 0.5, 0.0, float2(last));
+		uint2 a = uint2(pos);
+		uint2 b = uint2(ceil(pos));
+		float2 f = frac(pos);
+		float2 top = float2(srcWorkingDepth.Load(int3(a, level)), srcWorkingDepth.Load(int3(b.x, a.y, level)));
+		float2 bottom = float2(srcWorkingDepth.Load(int3(a.x, b.y, level)), srcWorkingDepth.Load(int3(b, level)));
+		// Check the footprint before blending. A small weight can hide a large
+		// depth step and move a silhouette across the receiver's horizon.
+		float2 lo = min(top, bottom);
+		float2 hi = max(top, bottom);
+		if (max(hi.x, hi.y) - min(lo.x, lo.y) >= Thickness) {
+			float2 nearest = f.y < 0.5 ? top : bottom;
+			return f.x < 0.5 ? nearest.x : nearest.y;
+		}
+		float2 row = lerp(top, bottom, f.y);
+		return lerp(row.x, row.y, f.x);
+	}
+
 	void Integrate(uint2 pixel, float2 uv, float z, float3 normal, out float ao, out float4 luma, out float2 chroma)
 	{
 		const float3 origin = ScreenToViewPosition(uv, z);
@@ -27,6 +65,8 @@ namespace PresetGI
 #else
 		const float2 noise = SpatioTemporalNoise(pixel, SharedData::FrameCount);
 #endif
+		uint width, height, levels;
+		srcWorkingDepth.GetDimensions(0, width, height, levels);
 		const float2 frameScale = FrameDim * RcpTexDim;
 		// Depth starts at display resolution. Normals and radiance start on the working grid.
 #ifdef THREE_QUARTER_RES
@@ -82,29 +122,36 @@ namespace PresetGI
 					// The offset counts working pixels. Depth starts at display resolution.
 					float mip = clamp(log2(offset) + depthBias - 3.3, float(ScreenSpaceGI::SourceMip), 4.0);
 					float depth = srcWorkingDepth.SampleLevel(samplerPointClamp, sampleUV * frameScale, mip);
-					float3 delta = ScreenToViewPosition(sampleUV, depth) - origin;
-					float d2 = max(dot(delta, delta), EPSILON_LENGTH_SQ);
-					float invDistance = rsqrt(d2);
-					float front = ACosClamped(dot(delta, eye) * invDistance);
-					bool occluder = step < NumSteps && d2 < occlusionRadius * occlusionRadius;
-					if (occluder && ScreenSpaceGI::RejectSelf && dot(delta - eye * Thickness, normal) <= 0.0) {
-						// A wall can cross the receiver plane without belonging to the receiver.
-						// Only reject a crossing slab if its normal faces the same hemisphere.
-						float level = max(mip - depthBias, 0.0);
-						float3 surface = GBuffer::DecodeNormal(srcNormal.SampleLevel(samplerPointClamp, sampleUV * OUT_FRAME_SCALE, level));
-						occluder = dot(surface, normal) <= 0.0;
-					}
-					if (occluder) {
-						float back = ACosClamped(HorizonCosBack(delta, eye, Thickness));
-						uint mask = Sectors(front, back, side, tilt);
-						// Near-to-far traversal assigns coincident sectors to the first hit.
-						coverage += countbits(mask & ~blocked) * saturate(1.0 - d2 * invDistance * invRadius);
-						blocked |= mask;
+					if (step < NumSteps) {
+						float aoDepth = OcclusionDepth(sampleUV, mip, levels - 1u, depth);
+						float3 delta = ScreenToViewPosition(sampleUV, aoDepth) - origin;
+						float d2 = max(dot(delta, delta), EPSILON_LENGTH_SQ);
+						float invDistance = rsqrt(d2);
+						bool occluder = d2 < occlusionRadius * occlusionRadius;
+						if (occluder && ScreenSpaceGI::RejectSelf && dot(delta - eye * Thickness, normal) <= 0.0) {
+							// A wall can cross the receiver plane without belonging to the receiver.
+							// Only reject a crossing slab if its normal faces the same hemisphere.
+							uint level = min(uint(max(mip - depthBias, 0.0) + 0.5), levels - 1u);
+							uint2 cell = min(uint2(sampleUV * OUT_FRAME_DIM) >> level, LastCell(OUT_FRAME_DIM, level));
+							float3 surface = GBuffer::DecodeNormal(srcNormal.Load(int3(cell, level)));
+							occluder = dot(surface, normal) <= 0.0;
+						}
+						if (occluder) {
+							float front = ACosClamped(dot(delta, eye) * invDistance);
+							float back = ACosClamped(HorizonCosBack(delta, eye, Thickness));
+							uint mask = Sectors(front, back, side, tilt);
+							// Near-to-far traversal assigns coincident sectors to the first hit.
+							coverage += countbits(mask & ~blocked) * saturate(1.0 - d2 * invDistance * invRadius);
+							blocked |= mask;
+						}
 					}
 #ifdef GI
 					// Keep the shared diffuse transport radius independent of AO.
 					if (step < NumSteps && offset >= local)
 						continue;
+					float3 delta = ScreenToViewPosition(sampleUV, depth) - origin;
+					float d2 = max(dot(delta, delta), EPSILON_LENGTH_SQ);
+					float invDistance = rsqrt(d2);
 					// Light samples represent solid angle. Integrate sin(theta) over
 					// the visible part of the slice before applying the receiver cosine.
 					// Limit the shared 300-unit GI slab to the preset's bounce radius.
